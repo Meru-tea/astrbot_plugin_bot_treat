@@ -47,6 +47,7 @@ from .decision import (
     decide_eat,
     forced_reason,
     get_state,
+    is_soft_satiated,
     keyword_blocked,
     load_states,
     note_feed,
@@ -62,7 +63,7 @@ from . import standalone_image
 from . import stats as stat_lib
 
 PLUGIN_NAME = "astrbot_plugin_bot_treat"
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 # 入口 handler 的优先级。**必须是正数**，否则拿不到「照片事件」。
 #
@@ -169,6 +170,7 @@ STATUS_OK = {"ok", "success", "succeeded"}
 # 回一句「投喂要带图哦」，功能等于没做。见 _handle 里的调用点注释。
 STATS_RANK_COMMANDS = ("投喂排行榜", "投喂排行", "喂食排行", "投喂榜", "喂食榜")
 STATS_SELF_COMMANDS = ("投喂统计", "喂食统计", "投喂数据", "投喂记录", "喂食记录")
+STATS_STATUS_COMMANDS = ("投喂状态", "喂食状态")
 
 
 def _raw_text(event: AstrMessageEvent) -> str:
@@ -249,7 +251,8 @@ class BotTreatPlugin(Star):
 
     用法：
       投喂 + 食物照片            （私聊建议用 /投喂 开头）
-      触发词：投喂 / 喂食 / 喂饭 / 喂你吃 / 喂我吃 / 给你吃 / 请你吃 / 尝尝这个 / 吃这个
+      触发词：投喂 / 喂食 / 喂饭 / 给你吃 / 请你吃 / 尝尝这个 / 吃这个
+      查询词：投喂统计 / 投喂排行 / 投喂状态
       必须带图——不带图的消息我完全不会介入，你还是可以照常跟我聊天。
     """
 
@@ -421,17 +424,16 @@ class BotTreatPlugin(Star):
         own = _own_flag(event)
         until = self._feed_windows.get(key, 0.0)
 
-        # 入口自证：只记前若干次，用来区分「闸门没被调用」与「调用了但提前返回」
+        # 入口自证与私聊出站诊断统一降为 DEBUG，避免常态下刷屏 INFO
         self._gate_calls += 1
         if self._gate_calls <= 30:
-            logger.info(
+            logger.debug(
                 f"bot_treat: 闸门被调用 #{self._gate_calls} key={key} "
                 f"私聊={_is_private_event(event)} own={own} 含图={_has_image_hint(event)}"
             )
 
-        # 诊断：私聊出站结果每次记一行（低频），用于确认闸门到底有没有被调用
         if _is_private_event(event):
-            logger.info(
+            logger.debug(
                 f"bot_treat: 闸门 key={key} own={own} 窗口剩余={max(0.0, until - now):.0f}s "
                 f"含图={_has_image_hint(event)} "
                 f"照片事件={_is_plain_photo_event(event, str(getattr(event, 'message_str', '') or ''))} "
@@ -560,7 +562,8 @@ class BotTreatPlugin(Star):
             return None
         is_rank = any(cmd.startswith(token) for token in STATS_RANK_COMMANDS)
         is_self = any(cmd.startswith(token) for token in STATS_SELF_COMMANDS)
-        if not (is_rank or is_self):
+        is_status = any(cmd.startswith(token) for token in STATS_STATUS_COMMANDS)
+        if not (is_rank or is_self or is_status):
             return None
 
         try:
@@ -580,10 +583,13 @@ class BotTreatPlugin(Star):
         except Exception:
             pass
 
+        label = "排行" if is_rank else ("状态" if is_status else "自己")
         logger.info(
             f"bot_treat: 统计命令 text={_clip(cmd, 24)!r} "
-            f"群={bool(group_id)} 口径={'排行' if is_rank else '自己'} user={uid}"
+            f"群={bool(group_id)} 口径={label} user={uid}"
         )
+        if is_status:
+            return self._format_status(uid, cfg)
         if is_rank:
             return stat_lib.format_group_rank(
                 self._stats_data, group_id, limit=cfg.stats_rank_size
@@ -591,6 +597,33 @@ class BotTreatPlugin(Star):
         return stat_lib.format_user_stats(
             self._stats_data, uid, group_id=group_id, limit_foods=3
         )
+
+    def _format_status(self, uid: str, cfg: TreatConfig) -> str:
+        """输出当前用户的投喂配额 / 冷却 / 插件运行状态。"""
+        now = time.time()
+        today = today_key(now)
+        prune_states(self._states, today)
+        st = get_state(self._states, uid, today)
+        accepted = int(st.get("accepted") or 0)
+        remain = max(0, cfg.daily_limit - accepted)
+        last_ts = float(st.get("last_ts") or 0.0)
+        if last_ts > 0 and cfg.cooldown_sec > 0 and (now - last_ts) < cfg.cooldown_sec:
+            cd_txt = f"冷却中（剩 {int(cfg.cooldown_sec - (now - last_ts))} 秒）"
+        else:
+            cd_txt = "随时可喂"
+        if accepted >= cfg.daily_limit:
+            mood = "今日已到上限"
+        elif is_soft_satiated(st, cfg):
+            mood = "有点饱了（可能拒绝）"
+        else:
+            mood = "还饿着呢"
+        return "\n".join([
+            f"【投喂状态 · v{VERSION}】",
+            f"运行模式：{cfg.bridge_mode}（实际 {self.bridge.effective_mode()}）",
+            f"今日已吃：{accepted}/{cfg.daily_limit} 份（软饱腹 {cfg.satiety_threshold} 份，还可喂 {remain} 份）",
+            f"状态：{mood} · 冷却：{cd_txt}",
+            f"参考图模式：{'人设图+食物图' if cfg.use_food_as_ref else '仅人设图'} · dry_run={'开' if cfg.dry_run else '关'}",
+        ])
 
     async def _hold_photo_event(self, event: AstrMessageEvent, cfg: TreatConfig) -> None:
         """照片消息上的「延迟裁决」（handler 层，唯一回复的主机制）。
@@ -747,7 +780,7 @@ class BotTreatPlugin(Star):
                     has_result = event.get_result() is not None
                 except Exception:
                     has_result = "?"
-                logger.info(
+                logger.debug(
                     f"bot_treat: 私聊事件 #{self._entry_calls} 文本={_clip(text, 24)!r} "
                     f"含图={_has_image_hint(event)} 组件={_component_names(event)} "
                     f"已停止={stopped} 已有结果={has_result}"
@@ -820,16 +853,16 @@ class BotTreatPlugin(Star):
 
         if not hint and not lookback:
             # 没有图：先别急着回「要带图」——可能是「先说投喂、再发照片」。
-            # 先开窗口等她随后要发的照片（那期间她若对照片发即时回复会被闸门拦下）；
-            # 若最终没等到，再按渠道决定是否接管；自然语言渠道完全不介入（不抢闲聊）。
+            # 自然语言无图触发（slash=False）不再提前打开抑制窗口，避免「投喂一下隔壁猫」
+            # 这类普通闲聊在等待的 8 秒内误拦其他正常回复；只有显式 /投喂 才先开窗。
             if not slash and not cfg.enable_natural_language:
                 return
             key = _session_key(event)
-            self._open_window(key, cfg)
+            if slash:
+                self._open_window(key, cfg)
             lookback = await self._await_photo(user_id, raw_sender, cfg)
             if not lookback:
                 if not slash:
-                    self._close_window(key)
                     return
                 self._arm_feed(event, cfg)
                 try:
@@ -839,7 +872,7 @@ class BotTreatPlugin(Star):
                     pass
                 yield event.plain_result(FALLBACK_TEXTS["no_image"])
                 return
-            # 等到了照片：继续按「有图」走下面的流程
+            # 等到了照片：继续按「有图」走下面的流程（会在后面 _arm_feed 开窗）
 
         # 有图但明确关掉了自然语言通道时，只有斜杠命令可用
         if not slash and not cfg.enable_natural_language:
@@ -892,6 +925,10 @@ class BotTreatPlugin(Star):
         except Exception:
             group_id = ""
         sender_name = _sender_name(event)
+        feeder_label = (
+            f"群友「{sender_name}」" if sender_name else "群友"
+        ) if group_id else "主人"
+        mem_scope = "group" if group_id else "private"
 
         # 1) 取图：优先用「照片挂起」时预先落好的图（那条照片事件已被我们 stop，
         #    她的 handler 不会再落盘，回看目录里也就没有它）；其次本轮消息（**含引用消息里的图**，
@@ -939,16 +976,33 @@ class BotTreatPlugin(Star):
             yield event.plain_result(FALLBACK_TEXTS["blocked_keyword"])
             return
 
+        # 2.5) 提前检查冷却与每日硬上限：必拒场景不再白烧视觉识别（省 token + 最多 30s）
+        today = today_key()
+        prune_states(self._states, today)
+        state = get_state(self._states, user_id, today)
+        forced = forced_reason(state, cfg)
+        if forced in ("cooldown", "daily_limit"):
+            logger.info(f"bot_treat: 提前拦截({forced}) user={user_id}，跳过视觉识别")
+            fb_key = "cooldown" if forced == "cooldown" else "quota_exhausted"
+            reply_out = FALLBACK_TEXTS[fb_key]
+            note_feed(self._states, user_id, today, accepted=False)
+            self._note_stat(user_id, stat_lib.KIND_REFUSED, group_id=group_id, name=sender_name)
+            self._persist()
+            if not cfg.dry_run:
+                await self.bridge.archive_turn(umo, f"{feeder_label}投喂（被{forced}拦下）", reply_out)
+            yield event.plain_result(reply_out)
+            return
+
         # 3) 食物识别
         food = await recognize_food(self.bridge, paths, cfg)
         if food is None:
-            # 这一步以前是静默 return 的，实测白白多花一轮排查（看不出是"没认出"还是"没收到图"）
+            # 视觉模型调用失败 / 超时 / 非法 JSON → 记 failed，区别于用户拍糊图
             logger.warning(
-                f"bot_treat: 食物识别失败（视觉模型没返回可解析的 JSON）user={user_id}"
+                f"bot_treat: 食物识别失败（视觉模型未返回可解析 JSON）user={user_id}"
             )
-            self._note_stat(user_id, stat_lib.KIND_BLOCKED, group_id=group_id, name=sender_name)
+            self._note_stat(user_id, stat_lib.KIND_FAILED, group_id=group_id, name=sender_name)
             self._persist_stats()
-            yield event.plain_result(FALLBACK_TEXTS["unreadable"])
+            yield event.plain_result(FALLBACK_TEXTS["vision_failed"])
             return
         if food.confidence < 0.3 and food.name == "看不清":
             logger.info(
@@ -959,8 +1013,6 @@ class BotTreatPlugin(Star):
             yield event.plain_result(FALLBACK_TEXTS["unreadable"])
             return
         if not food.edible:
-            today = today_key()
-            prune_states(self._states, today)
             note_feed(self._states, user_id, today, accepted=False)
             # 统计与 feed_state 语义不同，**不合并**：feed_state 把"非食物"计入当日 total，
             # 统计账本把它记成 blocked（没进决策），这样才能说清"成功率"。
@@ -970,13 +1022,7 @@ class BotTreatPlugin(Star):
             yield event.plain_result(self._non_food_text(food))
             return
 
-        # 4) 状态与情境
-        today = today_key()
-        prune_states(self._states, today)
-        state = get_state(self._states, user_id, today)
-        forced = forced_reason(state, cfg)
-
-        # 5) 吃不吃决策
+        # 4) 吃不吃决策（soft satiety 会在 decide_eat 内提示 LLM 倾向拒绝但可破例）
         decision = await decide_eat(
             self.bridge,
             food,
@@ -984,6 +1030,7 @@ class BotTreatPlugin(Star):
             cfg,
             self.bridge.persona_excerpt(),
             forced,
+            feeder_label=feeder_label,
         )
         logger.info(
             f"bot_treat: 决策 user={user_id} food={food.name} conf={food.confidence:.2f} "
@@ -998,9 +1045,14 @@ class BotTreatPlugin(Star):
             self._persist()
             if cfg.enable_memory_writeback:
                 await self.bridge.memory_writeback(
-                    f"主人投喂{food.name}，我没吃：{decision.reason or '不想吃'}",
+                    f"{feeder_label}投喂{food.name}，我没吃：{decision.reason or '不想吃'}",
                     tags=["feed", "persona_life", "food", food.name, "refused"],
                     session_id=umo,
+                    scope=mem_scope,
+                )
+            if not cfg.dry_run:
+                await self.bridge.archive_turn(
+                    umo, f"{feeder_label}投喂了{food.name}", decision.reply_text
                 )
             yield event.plain_result(decision.reply_text)
             return
@@ -1134,10 +1186,14 @@ class BotTreatPlugin(Star):
             # （默认 LLM 链路已在入口处掐掉，此处无需重复处理）
             if cfg.enable_memory_writeback:
                 await self.bridge.memory_writeback(
-                    f"主人投喂{food.name}，我吃了。{decision.emotion}",
+                    f"{feeder_label}投喂{food.name}，我吃了。{decision.emotion}",
                     tags=["feed", "persona_life", "food", food.name, "accepted"],
                     session_id=umo,
+                    scope=mem_scope,
                 )
+            await self.bridge.archive_turn(
+                umo, f"{feeder_label}投喂了{food.name}", decision.reply_text
+            )
             return
 
         # 生图失败：只说「没吃成」，**绝不复用 decision.reply_text**
@@ -1148,6 +1204,8 @@ class BotTreatPlugin(Star):
             text_out = FALLBACK_TEXTS["no_api_config"]
         elif status == "invalid_reference":
             text_out = FALLBACK_TEXTS["invalid_reference"]
+        elif status == "timeout":
+            text_out = FALLBACK_TEXTS["gen_timeout"]
         else:
             text_out = FALLBACK_TEXTS["gen_failed"]
         logger.info(f"bot_treat: 生图未成功 status={status} detail={_clip(receipt.get('message'), 200)}")
@@ -1159,11 +1217,11 @@ class BotTreatPlugin(Star):
     def _non_food_text(food) -> str:
         danger = food.danger_text()
         if "非食物" in danger or food.category == "非食物":
-            return "喂喂，这又不是食物，我可是高性能的，别想糊弄我！"
+            return "喂喂，这又不是食物，别想糊弄我啦！"
         if "酒精" in danger:
-            return "这个不行啦，我可是还没到能喝酒的年纪呢，哼。"
+            return "这个不行啦，含酒精的东西我可不能喝呢。"
         if "药物" in danger:
-            return "药才不能乱吃呢，你想让我的核心出故障吗？"
+            return "药才不能乱吃呢，可别拿这个逗我啦。"
         if "活体" in danger:
-            return "活的怎么能吃呀，喂喂，先把它放回去！"
+            return "活的怎么能吃呀，快放它回去！"
         return f"这个不行啦（{danger}），换一个给我嘛。"

@@ -58,7 +58,7 @@ DECISION_SYSTEM_TMPL = """{persona}
 - 任何情况下都不要提到内部机制词汇。"""
 
 DECISION_USER_TMPL = """—— 现在发生的事 ——
-主人刚给你投喂了一份食物。
+{feeder_label}刚给你投喂了一份食物。
 [食物信息] {food_json}
 [你的状态] 今天已被投喂 {today_count} 次；距上一次投喂 {since_last_text}；今日已吃下 {satiety}/{threshold} 份{limit_note}{forced_note}
 
@@ -82,8 +82,10 @@ def build_decision_user(
     threshold: int,
     limit_note: str = "",
     forced_note: str = "",
+    feeder_label: str = "主人",
 ) -> str:
     return DECISION_USER_TMPL.format(
+        feeder_label=(str(feeder_label or "").strip() or "主人"),
         food_json=food_json,
         today_count=today_count,
         since_last_text=since_last_text,
@@ -140,20 +142,22 @@ def build_eat_prompt(
 # ---------------------------------------------------------------- 4. 降级文案
 
 FALLBACK_TEXTS = {
-    "bridge_down": "唔…我的系统有点卡，等我缓一下下嘛。",
+    "bridge_down": "唔…这边暂时有点卡，等我缓一下下嘛。",
     "no_image": "投喂要带图哦～先把食物照片发给我，再说一声投喂嘛。",
     "image_lost": "图没收到呀，再发一次？",
     "unreadable": "这个我看不清是什么…重发张清楚的嘛。",
-    "non_food": "喂喂，这又不是食物，我可是高性能的，别想糊弄我！",
+    "vision_failed": "唔…刚才没看清这张图，识别好像走神了，稍后再试试嘛。",
+    "non_food": "喂喂，这又不是食物，别想糊弄我啦！",
     "blocked_small": "这种小贴纸才不算食物呢，哼。",
     "blocked_keyword": "这个不行啦，换一个给我嘛。",
     "gen_failed": "诶…刚才那口没吃成，等我一下下嘛。",
-    "no_api_config": "唔…我这边的出图接口还没配好呢，先让主人去设置里补齐吧。",
+    "gen_timeout": "诶…等了好久刚才那口还没端上来，稍后再试试嘛。",
+    "no_api_config": "唔…我这边的出图接口还没配好呢，先去设置里补齐吧。",
     "invalid_reference": "这张照片我有点用不上呢…换一张清楚点的试试？",
-    "quota_exhausted": "今天已经喂我这么多啦，再吃下去核心要过热了…",
+    "quota_exhausted": "今天已经喂我好多啦，真的吃不下啦。",
     "unauthorized": "这个场合我不太方便吃东西呢。",
     "cooldown": "刚吃完呢，等我缓一缓嘛。",
-    "satiety": "吃不下了啦，我可是高性能的，不是垃圾桶！",
+    "satiety": "吃不下了啦，再塞就真的撑坏了！",
     "decide_failed_eat": "唔…那就勉强吃一口吧。",
 }
 

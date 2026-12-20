@@ -832,6 +832,10 @@ class CompanionBridge:
                 current = getattr(plugin, "external_image_api_endpoints", None)
                 true_original = list(current) if isinstance(current, list) else []
                 _ENDPOINT_ORIGINALS[key] = true_original
+            else:
+                logger.warning(
+                    "bot_treat: 检测到并发的生图接口临时覆盖（已共享原始队列快照，避免覆盖污染）"
+                )
             items = [dict(x) if isinstance(x, dict) else {} for x in true_original]
             if not items:
                 items = [{}]
@@ -942,8 +946,14 @@ class CompanionBridge:
                 timeout=timeout,
             )
         finally:
+            # 取消尚未触发的还原定时器，避免任务泄漏或重复回调
+            if restore_timer is not None and not restore_timer.done():
+                try:
+                    restore_timer.cancel()
+                except Exception:
+                    pass
             # 幂等：正常情况下定时器已在 ~15s 时还原，此处多为空操作；
-            # 只有"调用立即失败"这种快路径才会真正在这里还原。
+            # 只有"调用立即失败"或先于 15s 返回时才会真正在这里还原。
             self._pop_image_endpoint_override(snapshot)
 
     async def _call_generate_photo(
@@ -1334,9 +1344,58 @@ class CompanionBridge:
                 return os.path.abspath(saved)
         return ""
 
+    # -------------------------------------------------- 会话历史补写
+
+    async def archive_turn(
+        self,
+        session_id: str,
+        user_text: str,
+        assistant_text: str,
+    ) -> bool:
+        """把本插件截获并直接回复的投喂回合补写进 AstrBot 当前会话历史。
+
+        只往**已存在**的会话追加（取不到 conversation_id 就跳过，不硬建空会话），
+        避免用户紧接着问「好吃吗？」「干嘛不吃？」时模型接不上话。
+        """
+        sid = str(session_id or "").strip()
+        reply = str(assistant_text or "").strip()
+        if not sid or not reply:
+            return False
+        mgr = getattr(self.context, "conversation_manager", None)
+        get_cid = getattr(mgr, "get_curr_conversation_id", None) if mgr is not None else None
+        add_pair = getattr(mgr, "add_message_pair", None) if mgr is not None else None
+        if not callable(get_cid) or not callable(add_pair):
+            return False
+        try:
+            cid = await _acall(get_cid, sid)
+            if not cid:
+                return False
+            from astrbot.core.agent.message import (  # type: ignore
+                AssistantMessageSegment,
+                UserMessageSegment,
+            )
+
+            await _acall(
+                add_pair,
+                cid,
+                UserMessageSegment(content=str(user_text or "[投喂]").strip()[:200]),
+                AssistantMessageSegment(content=reply[:400]),
+            )
+            return True
+        except Exception as e:
+            logger.debug(f"bot_treat: 补写会话历史失败({type(e).__name__}): {_clip(e, 140)}")
+            return False
+
     # -------------------------------------------------- 记忆回写
 
-    async def memory_writeback(self, content: str, tags: list[str], session_id: str = "") -> bool:
+    async def memory_writeback(
+        self,
+        content: str,
+        tags: list[str],
+        session_id: str = "",
+        *,
+        scope: str = "",
+    ) -> bool:
         text = str(content or "").strip()
         if not text or not tags:
             return False
@@ -1354,10 +1413,18 @@ class CompanionBridge:
             return False
         sid = (session_id or "bot_treat")[:180]
         platform = sid.split(":", 1)[0] if ":" in sid else ""
+        resolved_scope = str(scope or "").strip()
+        if not resolved_scope:
+            if ":GroupMessage:" in sid:
+                resolved_scope = "group"
+            elif ":FriendMessage:" in sid:
+                resolved_scope = "private"
+            else:
+                resolved_scope = "unknown"
         key = f"bot_treat_{uuid.uuid4().hex[:12]}"
         full_kwargs = {
             "content": text[:800],
-            "scope": "unknown",
+            "scope": resolved_scope,
             "session_id": sid,
             "platform": platform,
             "message_id": key,

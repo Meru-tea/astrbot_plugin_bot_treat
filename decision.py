@@ -324,7 +324,7 @@ def save_states(path: str, states: dict) -> None:
 
 
 def prune_states(states: dict, today: str) -> dict:
-    """跨天重置：day 不是今天的记录清空计数，只保留 last_ts 供冷却使用。"""
+    """跨天重置：day 不是今天的记录清空计数，保留 last_ts 供跨零点冷却使用。"""
     for uid, st in list(states.items()):
         if not isinstance(st, dict):
             states.pop(uid, None)
@@ -333,7 +333,7 @@ def prune_states(states: dict, today: str) -> dict:
             st["day"] = today
             st["accepted"] = 0
             st["total"] = 0
-            st["last_ts"] = 0.0
+            st["last_ts"] = float(st.get("last_ts") or 0.0)
     return states
 
 
@@ -359,17 +359,29 @@ def note_feed(states: dict, uid: str, today: str, *, accepted: bool, now: Option
 
 
 def forced_reason(state: dict, cfg: TreatConfig, now: Optional[float] = None) -> str:
-    """必须拒绝的情境原因（空串=没有强制约束）。"""
+    """必须拒绝的情境原因（空串=没有强制约束）。
+
+    设计：
+    - `cooldown`：只要距上次投喂（含跨零点）不足 cooldown_sec 就强制拒绝；
+    - `daily_limit`：达到每日硬上限强制拒绝；
+    - `satiety_threshold`：低于 `daily_limit` 时仅作为软饱腹提示喂给 LLM（见 `is_soft_satiated`），
+      避免把 `daily_limit` 遮蔽成永远走不到的死代码；若配置为 `satiety_threshold > daily_limit`
+      仍由 `daily_limit` 先拦。
+    """
     now = float(now if now is not None else time.time())
     accepted = int(state.get("accepted") or 0)
     last_ts = float(state.get("last_ts") or 0.0)
-    if int(state.get("total") or 0) > 0 and cfg.cooldown_sec > 0 and (now - last_ts) < cfg.cooldown_sec:
+    if last_ts > 0 and cfg.cooldown_sec > 0 and (now - last_ts) < cfg.cooldown_sec:
         return "cooldown"
-    if accepted >= cfg.satiety_threshold:
-        return "satiety"
     if accepted >= cfg.daily_limit:
         return "daily_limit"
     return ""
+
+
+def is_soft_satiated(state: dict, cfg: TreatConfig) -> bool:
+    """是否已达到软饱腹阈值（未到每日硬上限时提醒 LLM 倾向拒绝、可破例）。"""
+    accepted = int(state.get("accepted") or 0)
+    return cfg.satiety_threshold <= accepted < cfg.daily_limit
 
 
 def since_last_text(state: dict, now: Optional[float] = None) -> str:
@@ -463,6 +475,7 @@ async def decide_eat(
     persona: str,
     forced: str,
     now: Optional[float] = None,
+    feeder_label: str = "主人",
 ) -> FeedDecision:
     now = float(now if now is not None else time.time())
     today_count = int(state.get("total") or 0)
@@ -475,6 +488,8 @@ async def decide_eat(
         forced_note = "（你今天已经吃得够多了，必须拒绝，理由围绕「太饱了」）"
     elif forced == "daily_limit":
         forced_note = "（今天的投喂量已经到上限，必须拒绝，理由围绕「吃不下了 / 今天够了」）"
+    elif is_soft_satiated(state, cfg):
+        forced_note = "（你今天已经吃得比较饱了：倾向于拒绝，但若心情不错或这份食物很吸引人，也可以勉强再吃一口）"
 
     user_prompt = build_decision_user(
         food_json=food.as_json(),
@@ -484,6 +499,7 @@ async def decide_eat(
         threshold=cfg.satiety_threshold,
         limit_note=f"（每日上限 {cfg.daily_limit} 份）",
         forced_note=forced_note,
+        feeder_label=feeder_label,
     )
     raw = await bridge.llm(
         user_prompt,
